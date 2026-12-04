@@ -6,6 +6,10 @@
   <em>Query-time evidence organization for long-term multimodal memory.</em>
 </p>
 
+<p align="center">
+  <strong>Accepted at AAAI 2027</strong>
+</p>
+
 GraphMemix builds a bounded, query-relevant graph over multimodal memories. It
 combines multi-view retrieval, direct-evidence verification,
 anchor-conditioned relation verification, and evidence-forest optimization to
@@ -21,6 +25,7 @@ ATM-Bench-Hard evidence-graph extension.
 
 ## 📰 Updates
 
+- **2026-12-04** — GraphMemix was accepted at AAAI 2027.
 - **2026-08-27** — Paper released on [arXiv:2608.26983](https://arxiv.org/abs/2608.26983).
 
 ## 🎯 Overview
@@ -127,7 +132,7 @@ Baselines: [official Omni results](https://github.com/zjunlp/MobileMem/blob/fa5c
 ## 🛠️ Installation
 
 ```bash
-git clone https://github.com/ligeng0197/graphmemix.git
+git clone https://github.com/memorax-ai/graphmemix.git
 cd graphmemix
 python -m pip install -e '.[methods]'
 ```
@@ -271,10 +276,12 @@ graph-memix/
 If you use GraphMemix, please cite:
 
 ```bibtex
-@misc{li2026graphmemix,
+@inproceedings{li2027graphmemix,
   title         = {GraphMemix: Query-Aware Evidence Forests for Long-Term Multimodal Agent Memory},
   author        = {Li, Geng and Wang, Yuhao and Li, Dong and Hao, Jianye and Peng, Yuxin},
-  year          = {2026},
+  booktitle     = {Proceedings of the AAAI Conference on Artificial Intelligence},
+  year          = {2027},
+  note          = {To appear},
   eprint        = {2608.26983},
   archivePrefix = {arXiv},
   primaryClass  = {cs.AI},

@@ -12,7 +12,7 @@ dependencies = []
 
 [project.urls]
 Paper = "https://arxiv.org/abs/2608.26983"
-Source = "https://github.com/ligeng0197/graphmemix"
+Source = "https://github.com/memorax-ai/graphmemix"
 Mirror = "https://gitee.com/oking9/graph-memix"
 
 [project.optional-dependencies]

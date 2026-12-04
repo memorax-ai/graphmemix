@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If you use GraphMemix, please cite the accompanying paper."
+message: "If you use GraphMemix, please cite the AAAI 2027 paper."
 title: "GraphMemix"
 type: software
 authors:
@@ -14,10 +14,10 @@ authors:
   - family-names: Peng
     given-names: Yuxin
 date-released: 2026-08-27
-repository-code: "https://github.com/ligeng0197/graphmemix"
+repository-code: "https://github.com/memorax-ai/graphmemix"
 url: "https://arxiv.org/abs/2608.26983"
 preferred-citation:
-  type: article
+  type: conference-paper
   title: "GraphMemix: Query-Aware Evidence Forests for Long-Term Multimodal Agent Memory"
   authors:
     - family-names: Li
@@ -30,8 +30,12 @@ preferred-citation:
       given-names: Jianye
     - family-names: Peng
       given-names: Yuxin
-  journal: "arXiv"
-  year: 2026
+  conference:
+    name: "AAAI Conference on Artificial Intelligence (AAAI 2027)"
+  collection-title: "Proceedings of the AAAI Conference on Artificial Intelligence"
+  collection-type: "proceedings"
+  status: "accepted"
+  year: 2027
   identifiers:
     - type: url
       value: "https://arxiv.org/abs/2608.26983"
