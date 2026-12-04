@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>Accepted at AAAI 2027</strong>
+  <strong>🎉 Accepted at AAAI 2027 🎉</strong>
 </p>
 
 GraphMemix builds a bounded, query-relevant graph over multimodal memories. It
@@ -25,7 +25,7 @@ ATM-Bench-Hard evidence-graph extension.
 
 ## 📰 Updates
 
-- **2026-12-04** — GraphMemix was accepted at AAAI 2027.
+- **2026-12-04** — GraphMemix was accepted at AAAI 2027. 🎉🎉🎉
 - **2026-08-27** — Paper released on [arXiv:2608.26983](https://arxiv.org/abs/2608.26983).
 
 ## 🎯 Overview
@@ -276,12 +276,10 @@ graph-memix/
 If you use GraphMemix, please cite:
 
 ```bibtex
-@inproceedings{li2027graphmemix,
+@misc{li2026graphmemix,
   title         = {GraphMemix: Query-Aware Evidence Forests for Long-Term Multimodal Agent Memory},
   author        = {Li, Geng and Wang, Yuhao and Li, Dong and Hao, Jianye and Peng, Yuxin},
-  booktitle     = {Proceedings of the AAAI Conference on Artificial Intelligence},
-  year          = {2027},
-  note          = {To appear},
+  year          = {2026},
   eprint        = {2608.26983},
   archivePrefix = {arXiv},
   primaryClass  = {cs.AI},
