@@ -244,7 +244,10 @@ class OpenAICompatibleQwenVL:
         count = self.count_input_tokens(messages, normalized_tools)
         self._local.last_input_tokens = count
         if count >= self.config.max_model_len:
-            raise ContextWindowExceeded(count, self.config.max_model_len)
+            raise ContextWindowExceeded(
+                count, self.config.max_model_len,
+                image_max_edge=_overflow_image_edge(messages, normalized_tools, self.config),
+            )
         # vLLM applies max_model_len to prompt + generated tokens. Preserve the
         # complete input and shrink only the output allowance when a valid
         # near-limit prompt leaves less room than the configured maximum.
@@ -311,13 +314,16 @@ class OpenAICompatibleQwenVL:
         return payload
 
 
-def estimate_multimodal_input_tokens(
+_PATCH_EDGE = 32
+_PATCH_WEIGHT = 1.25
+
+
+def _text_and_visual_parts(
     messages: Sequence[Mapping[str, Any]],
-    tools: Sequence[Mapping[str, Any]] | None = None,
-) -> int:
-    """Conservative fallback for hosted gateways without a tokenize endpoint."""
+    tools: Sequence[Mapping[str, Any]] | None,
+) -> tuple[int, list[Mapping[str, Any]]]:
     text_chars = 0
-    visual_tokens = 0
+    visuals = []
     for message in messages:
         content = message.get("content")
         parts = content if isinstance(content, list) else [content]
@@ -326,12 +332,37 @@ def estimate_multimodal_input_tokens(
                 text_chars += len(part)
             elif isinstance(part, Mapping):
                 if part.get("type") in {"image", "image_url", "video"}:
-                    visual_tokens += estimate_visual_input_tokens(part)
+                    visuals.append(part)
                 else:
                     text_chars += len(json.dumps(part, ensure_ascii=False))
     if tools:
         text_chars += len(json.dumps(list(tools), ensure_ascii=False))
-    return 16 + (text_chars + 2) // 3 + visual_tokens
+    return 16 + (text_chars + 2) // 3, visuals
+
+
+def estimate_multimodal_input_tokens(
+    messages: Sequence[Mapping[str, Any]],
+    tools: Sequence[Mapping[str, Any]] | None = None,
+) -> int:
+    """Conservative fallback for hosted gateways without a tokenize endpoint."""
+    text_tokens, visuals = _text_and_visual_parts(messages, tools)
+    return text_tokens + sum(estimate_visual_input_tokens(part) for part in visuals)
+
+
+def _overflow_image_edge(
+    messages: Sequence[Mapping[str, Any]],
+    tools: Sequence[Mapping[str, Any]] | None,
+    config: GenerationConfig,
+) -> int:
+    """Bound each frame by a square that fits its share of the remaining patches."""
+    text_tokens, visuals = _text_and_visual_parts(messages, tools)
+    remaining = config.max_model_len - text_tokens
+    if not visuals or remaining <= 0:
+        return 0
+    # Leave room for output, even if the configured allowance must shrink.
+    reserve = min(config.max_output_tokens, remaining // 2)
+    per_frame = (remaining - reserve) // len(visuals)
+    return _PATCH_EDGE * math.isqrt(int(per_frame / _PATCH_WEIGHT))
 
 
 def estimate_visual_input_tokens(part: Mapping[str, Any]) -> int:
@@ -354,17 +385,18 @@ def estimate_visual_input_tokens(part: Mapping[str, Any]) -> int:
             width, height = value.size
         if width <= 0 or height <= 0:
             raise ValueError("non-positive image dimensions")
-        patches = math.ceil(width / 32) * math.ceil(height / 32)
-        return max(1, math.ceil(1.25 * min(1536, patches)))
+        patches = math.ceil(width / _PATCH_EDGE) * math.ceil(height / _PATCH_EDGE)
+        return max(1, math.ceil(_PATCH_WEIGHT * min(1536, patches)))
     except Exception:
         return 1024
 
 
 class ContextWindowExceeded(RuntimeError):
-    def __init__(self, actual: int, maximum: int) -> None:
+    def __init__(self, actual: int, maximum: int, *, image_max_edge: int | None = None) -> None:
         super().__init__(f"input context has {actual} tokens; hard limit is {maximum}")
         self.actual = actual
         self.maximum = maximum
+        self.image_max_edge = image_max_edge
 
 
 def openai_tools(tools: Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:

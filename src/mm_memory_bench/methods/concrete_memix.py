@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
@@ -71,6 +72,15 @@ def _safe_context_dir(root: Path, context_id: str) -> Path:
     clean = re.sub(r"[^A-Za-z0-9_.-]+", "_", context_id).strip("._") or "context"
     suffix = hashlib.sha256(context_id.encode()).hexdigest()[:12]
     return root / "contexts" / f"{clean[:80]}-{suffix}"
+
+
+def _video_stamp(path: str) -> list[Any] | None:
+    """Avoid reusing sampled frames after replacing or rebasing the source."""
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return None
+    return [path, stat.st_size, stat.st_mtime_ns]
 
 
 def _visible_derived(memory: Mapping[str, Any]) -> dict[str, Any]:
@@ -291,6 +301,9 @@ class ConcreteMemixMethod(BaseMemoryMethod):
         self._commits_since_checkpoint = 0
         self._memory_index = None
         self._media_failures: list[dict[str, str]] = []
+        self._failed_video_ids: set[str] = set()
+        self._frame_dir: Path | None = None
+        self._media_revision = 0
 
     def _make_config(self):
         # These are the benchmark-neutral defaults of the current Memix core.
@@ -313,6 +326,10 @@ class ConcreteMemixMethod(BaseMemoryMethod):
         self._commits_since_checkpoint = 0
         self._memory_index = None
         self._media_failures = []
+        self._failed_video_ids.clear()
+        state_dir = self._state_dir()
+        self._frame_dir = state_dir / "frames" if state_dir else None
+        self._media_revision = 0
         self._load_checkpoint()
         self._rebuild_memory_index()
 
@@ -337,6 +354,9 @@ class ConcreteMemixMethod(BaseMemoryMethod):
     def _ingest(self, memory: Mapping[str, Any]) -> None:
         memory_id = str(memory["memory_id"])
         if memory_id in self._processed_memory_ids:
+            if memory_id in self._failed_video_ids:
+                self._retry_failed_video(memory)
+                return
             # Canonical public identifiers may be repaired without changing the
             # media/text embedding. Hydrate old checkpoints so answer evidence
             # immediately sees the same source_id as a fresh run.
@@ -361,6 +381,48 @@ class ConcreteMemixMethod(BaseMemoryMethod):
         self._pending_embedding_units.extend(embedding_units)
         if len(self._pending_records) >= self.ingest_batch_size:
             self._flush_pending()
+
+    def _retry_failed_video(self, memory: Mapping[str, Any]) -> None:
+        """Replace a fallback only after all its videos can be sampled again."""
+        memory_id = str(memory["memory_id"])
+        if not any(
+            part.get("type") == "video" and part.get("path")
+            for part in memory.get("content", [])
+        ):
+            return
+        previous = len(self._media_failures)
+        record, units = self._adapt_memory(memory)
+        if len(self._media_failures) != previous:
+            # Keep the original index and diagnostics on another failed attempt.
+            del self._media_failures[previous:]
+            return
+        rows = [
+            i for i, unit in enumerate(self._embedding_units)
+            if unit["memory_id"] == memory_id
+        ]
+        if len(units) < len(rows):
+            raise RuntimeError(f"video unit count decreased for {memory_id}; rebuild the checkpoint")
+        vectors = self.embedder.encode_units(units)
+        if len(vectors) != len(units):
+            raise RuntimeError("Memix source embedder returned a different number of rows")
+        # FAISS IDs index _embedding_units. Preserve every other memory's IDs.
+        for i, row in enumerate(rows):
+            self.index.update(row, vectors[i:i + 1])
+            self._embedding_units[row] = units[i]
+        if len(units) > len(rows):
+            self.index.add(vectors[len(rows):])
+            self._embedding_units.extend(units[len(rows):])
+        current = self._record_by_id[memory_id]
+        current.clear()
+        current.update(record)
+        self._media_failures = [
+            f for f in self._media_failures if f["memory_id"] != memory_id
+        ]
+        self._failed_video_ids.discard(memory_id)
+        self._media_revision += 1
+        self._commits_since_checkpoint += 1
+        self._memory_index = None
+        self._save_checkpoint()
 
     def _flush_pending(self) -> None:
         if not self._pending_records:
@@ -469,21 +531,27 @@ class ConcreteMemixMethod(BaseMemoryMethod):
                 {"memory_id": memory_id, "text": text, "image": path}
                 for path in image_paths
             )
-        for path in video_paths:
+        for part in record["content"]:
+            if part.get("type") != "video" or not part.get("path"):
+                continue
+            path = str(part["path"])
+            stamp = _video_stamp(path) if self._frame_dir else None
             try:
                 frames = uniformly_sample_video(path, self.video_frames)
             except RuntimeError as exc:
+                self._failed_video_ids.add(memory_id)
                 self._media_failures.append(
                     {"memory_id": memory_id, "path": path, "error": str(exc)}
                 )
                 continue
+            images = self._store_video_frames(part, frames, stamp)
             units.extend(
                 {
                     "memory_id": memory_id,
                     "text": f"{text}\nvideo_frame={index}",
-                    "image": self._frame_path(memory_id, index, frame),
+                    "image": image,
                 }
-                for index, frame in enumerate(frames)
+                for index, image in enumerate(images)
             )
         if not units:
             units.append({"memory_id": memory_id, "text": text})
@@ -498,18 +566,60 @@ class ConcreteMemixMethod(BaseMemoryMethod):
             )
         return record, units
 
-    def _frame_path(self, memory_id: str, frame_index: int, frame: str) -> str:
-        state_dir = self._state_dir()
-        if state_dir is None or not frame.startswith("data:"):
-            return frame
-        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", memory_id).strip("._")
-        path = state_dir / "frames" / f"{safe[:120]}_{frame_index:02d}.jpg"
-        if not path.is_file():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            temporary = path.with_suffix(".tmp")
-            temporary.write_bytes(base64.b64decode(frame.split(",", 1)[1]))
-            os.replace(temporary, path)
-        return str(path)
+    def _store_video_frames(
+        self, part: dict[str, Any], frames: list[str], stamp: list[Any] | None,
+    ) -> list[str]:
+        """Address JPEGs by content and keep their order on each video part."""
+        if not self._frame_dir or not all(f.startswith("data:image/jpeg;base64,") for f in frames):
+            return frames
+        self._frame_dir.mkdir(parents=True, exist_ok=True)
+        digests = []
+        images = []
+        for frame in frames:
+            raw = base64.b64decode(frame.split(",", 1)[1])
+            digest = hashlib.sha256(raw).hexdigest()
+            path = self._frame_dir / f"{digest}.jpg"
+            if not path.is_file() or path.read_bytes() != raw:
+                tmp = tempfile.NamedTemporaryFile(dir=self._frame_dir, delete=False)
+                try:
+                    with tmp:
+                        tmp.write(raw)
+                    os.replace(tmp.name, path)
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)
+            digests.append(digest)
+            images.append(str(path))
+        if stamp is not None:
+            part["frame_cache"] = {
+                "source": stamp, "requested": self.video_frames, "sha256": digests,
+            }
+        return images
+
+    def _reader_video_frames(self, part: Mapping[str, Any], *, max_edge: int) -> list[str]:
+        path = str(part["path"])
+        cache = part.get("frame_cache")
+        if self._frame_dir and not max_edge and isinstance(cache, dict):
+            digests = cache.get("sha256")
+            if (
+                cache.get("requested") == self.video_frames
+                and cache.get("source") and cache["source"] == _video_stamp(path)
+                and isinstance(digests, list) and 0 < len(digests) <= self.video_frames
+            ):
+                frames = []
+                for digest in digests:
+                    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                        break
+                    try:
+                        raw = (self._frame_dir / f"{digest}.jpg").read_bytes()
+                    except OSError:
+                        break
+                    if hashlib.sha256(raw).hexdigest() != digest:
+                        break
+                    frames.append("data:image/jpeg;base64," + base64.b64encode(raw).decode("ascii"))
+                else:
+                    return frames
+        # Preserve resize-before-JPEG behavior and support older checkpoints.
+        return uniformly_sample_video(path, self.video_frames, max_edge=max_edge)
 
     def _retrieval_items(self) -> list[Any]:
         item_class = self.core.base.RetrievalItem
@@ -810,10 +920,7 @@ class ConcreteMemixMethod(BaseMemoryMethod):
                     )
                 elif part.get("type") == "video" and part.get("path"):
                     try:
-                        frames = uniformly_sample_video(
-                            str(part["path"]), self.video_frames,
-                            max_edge=image_max_edge,
-                        )
+                        frames = self._reader_video_frames(part, max_edge=image_max_edge)
                     except RuntimeError:
                         continue
                     evidence_content.append(
@@ -880,7 +987,10 @@ class ConcreteMemixMethod(BaseMemoryMethod):
             return
         state_dir.mkdir(parents=True, exist_ok=True)
         version = len(self._processed_memory_ids)
-        index_name = f"index-{version:08d}.faiss"
+        # A repaired video changes vectors without changing the memory count.
+        # Keep the previous index valid until state.json has been replaced.
+        revision = f"-r{self._media_revision}" if self._media_revision else ""
+        index_name = f"index-{version:08d}{revision}.faiss"
         temporary_index = state_dir / f"{index_name}.tmp"
         self.index.save(temporary_index)
         os.replace(temporary_index, state_dir / index_name)
@@ -893,6 +1003,8 @@ class ConcreteMemixMethod(BaseMemoryMethod):
             "media_failures": self._media_failures,
             "index_file": index_name,
         }
+        if self._media_revision:
+            state["media_revision"] = self._media_revision
         state_path = state_dir / "state.json"
         temporary = state_path.with_suffix(".tmp")
         temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
@@ -926,6 +1038,8 @@ class ConcreteMemixMethod(BaseMemoryMethod):
             {str(key): str(value) for key, value in dict(item).items()}
             for item in state.get("media_failures", [])
         ]
+        self._media_revision = int(state.get("media_revision", 0))
+        self._failed_video_ids = {f["memory_id"] for f in self._media_failures}
         self.index.load(state_dir / str(state["index_file"]))
         if self.index.size != len(self._embedding_units):
             raise RuntimeError("Memix checkpoint index/embedding-unit row mismatch")
