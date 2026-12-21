@@ -61,4 +61,5 @@ tests/test_h2hmem_converter.py
 tests/test_memeye_converter.py
 tests/test_mem_gallery_converter.py
 tests/test_backend_preflight.py
+tests/test_memix_video.py
 tests/test_text_cleaning.py

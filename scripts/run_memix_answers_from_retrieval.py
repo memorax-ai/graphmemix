@@ -150,6 +150,7 @@ def hydrate_reader(
         reader_ocr_budget_chars=reader_ocr_budget_chars,
     )
     method.begin_context({"context_id": str(state["context_id"])})
+    method._frame_dir = checkpoint_state.parent / "frames"
     method._records = [dict(record) for record in state["records"]]
     for record in method._records:
         source_id = public_source_ids.get(str(record["item_id"]))
@@ -300,9 +301,7 @@ def generate_action_aware_answer(
                 })
             elif part.get("type") == "video" and part.get("path"):
                 try:
-                    frames = uniformly_sample_video(
-                        str(part["path"]), method.video_frames, max_edge=image_edge
-                    )
+                    frames = method._reader_video_frames(part, max_edge=image_edge)
                 except RuntimeError:
                     continue
                 evidence_content.append({
@@ -399,7 +398,7 @@ def main() -> int:
         "--overflow-image-max-edge",
         type=int,
         default=2500,
-        help="After a 32K overflow, retry with images capped to this longest edge.",
+        help="Upper bound on the budget-based resize after overflow. Zero disables resizing.",
     )
     parser.add_argument("--source-top-k", type=int, default=200)
     parser.add_argument("--retries", type=int, default=3)
@@ -551,6 +550,13 @@ def main() -> int:
         for context_id, path in states.items()
     }
 
+    def row_contract(question_id: str) -> dict[str, Any]:
+        return {
+            **reader_contract,
+            "checkpoint_state_sha256": state_hashes.get(str(questions[question_id]["context_id"])),
+            "retrieval_row_sha256": retrieval_contract_sha256(retrieval[question_id]),
+        }
+
     completed = read_jsonl(args.output, "question_id") if args.resume and args.output.is_file() else {}
     incompatible_completed: list[str] = []
     for question_id, row in completed.items():
@@ -566,12 +572,7 @@ def main() -> int:
             metadata.get("reader_run_contract", {})
             if isinstance(metadata, Mapping) else {}
         )
-        expected_contract = {
-            **reader_contract,
-            "checkpoint_state_sha256": state_hashes.get(str(question["context_id"])),
-            "retrieval_row_sha256": retrieval_contract_sha256(retrieval_row),
-        }
-        if actual_ids != expected_ids or stored_contract != expected_contract:
+        if actual_ids != expected_ids or stored_contract != row_contract(question_id):
             incompatible_completed.append(question_id)
     if incompatible_completed:
         raise RuntimeError(
@@ -675,11 +676,7 @@ def main() -> int:
             def answer_one(values):
                 question, retrieval_row = values
                 question_id = str(question["question_id"])
-                question_contract = {
-                    **reader_contract,
-                    "checkpoint_state_sha256": state_hashes[str(question["context_id"])],
-                    "retrieval_row_sha256": retrieval_contract_sha256(retrieval_row),
-                }
+                question_contract = row_contract(question_id)
                 resolved = _resolved_question(reader, question)
                 graph_evidence = derived_graph_evidence(retrieval_row)
                 if graph_evidence:
@@ -773,7 +770,10 @@ def main() -> int:
                                     else method._generate_answer(resolved, evidence_ids)
                                 )
                             except ContextWindowExceeded as exc:
-                                if args.overflow_image_max_edge <= 0:
+                                retry_edge = args.overflow_image_max_edge
+                                if exc.image_max_edge is not None:
+                                    retry_edge = min(retry_edge, exc.image_max_edge)
+                                if retry_edge <= 0:
                                     raise
                                 overflow = exc
                                 prediction = (
@@ -785,14 +785,14 @@ def main() -> int:
                                         resolved,
                                         evidence_ids,
                                         actions,
-                                        low_image_max_edge=args.low_image_max_edge,
-                                        high_image_max_edge=args.overflow_image_max_edge,
+                                        low_image_max_edge=min(args.low_image_max_edge, retry_edge),
+                                        high_image_max_edge=retry_edge,
                                     )
                                     if args.respect_selected_actions
                                     else method._generate_answer(
                                         resolved,
                                         evidence_ids,
-                                        image_max_edge=args.overflow_image_max_edge,
+                                        image_max_edge=retry_edge,
                                     )
                                 )
                         result = {
@@ -813,7 +813,7 @@ def main() -> int:
                             result.update({
                                 "overflow_recovered": True,
                                 "original_input_tokens": overflow.actual,
-                                "overflow_image_max_edge": args.overflow_image_max_edge,
+                                "overflow_image_max_edge": retry_edge,
                             })
                         if resize_after_transport_error:
                             result.update({
@@ -881,12 +881,7 @@ def main() -> int:
                                     "retrieval_metadata": retrieval_row.get(
                                         "metadata", {}
                                     ),
-                                    "reader_run_contract": {
-                                        **reader_contract,
-                                        "checkpoint_state_sha256": state_hashes[
-                                            str(questions[question_id]["context_id"])
-                                        ],
-                                    },
+                                    "reader_run_contract": row_contract(question_id),
                                 },
                                 0.0,
                             ))

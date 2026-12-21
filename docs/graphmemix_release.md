@@ -43,6 +43,22 @@ missing outputs. The frozen calibration artifact is committed at
 `configs/release/calibration/shared_dev.json` and should not be refit during a
 benchmark run.
 
+### Video checkpoints
+
+When a memory includes raw video, the checkpoint stores sampled JPEGs by
+content and records their order separately for each video. The Reader reuses
+them at the original resolution and sampling count. It samples the source
+again for resized inputs, changed source paths, sizes or modification times,
+missing or damaged frames, and older checkpoints without frame metadata.
+After an input overflow the Reader estimates a new image size from the
+remaining context budget. The configured overflow edge is an upper bound.
+
+Resume the checkpoint stage after restoring an unreadable video. Once all
+videos in the affected memory decode successfully, its fallback vectors are
+replaced. Rebuild downstream artifacts tied to the old checkpoint. If a
+legacy checkpoint already used the same frame paths for distinct clips,
+build a fresh checkpoint to regenerate those embeddings.
+
 ## Commands
 
 Validate the configuration:
